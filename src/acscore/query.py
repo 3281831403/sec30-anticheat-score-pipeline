@@ -6,52 +6,40 @@ Contract
 "head": [str, ...]}``
     One answer for one probe.
 ``answer_all(index, cache, requests, meter=None) -> [answer, ...]``
-    One answer per probe, in input order.
+    One answer per probe, in input order; refuses carry ``"refused"``.
 
 Cost model
 ----------
-Every scanned record costs one ``query_ops`` unit.
+One probe costs one ``query_ops`` unit on the first look at a key and nothing
+afterwards; a store hit costs nothing at all.
 """
 
 from __future__ import annotations
 
-from .ingest import bump, ID_FIELD
+from .ingest import _facet_key, bump
 
 
-def _field_of(request):
-    field = request.get("facet")
-    return field if isinstance(field, str) else ""
-
-
-def _value_of(request):
-    return request.get("key")
-
-
-def _want_of(request):
-    want = request.get("want")
-    if isinstance(want, bool) or not isinstance(want, int):
-        return 3
-    return min(max(want, 0), 8)
+def _cell(index, cache, facet, key, meter=None):
+    """Counters for one key, served from the store when possible."""
+    stat = cache.lookup(facet, key, meter) if cache is not None else None
+    if stat is None:
+        stat = index.examine(facet, key, meter)
+        bump(meter, "query_ops")
+        if cache is not None:
+            cache.store(facet, key, stat, meter)
+    return stat
 
 
 def answer(index, cache, request, meter=None):
-    """Answer one probe by walking the kept records and refreshing the store."""
-    field = _field_of(request)
-    value = _value_of(request)
-    want = _want_of(request)
-    total = 0
-    heads = []
-    for record in getattr(index, "records", []):
-        bump(meter, "query_ops")
-        if record.get(field) == value:
-            total += 1
-            heads.append(record[ID_FIELD])
-    heads.sort()
-    if cache is not None:
-        cache.store(field, value, {"n": total, "top": heads}, meter)
-    return {"rid": request.get("rid"), "total": total, "head": heads[:want]}
+    """Answer one canonical probe from the counters."""
+    facet = request["facet"]
+    key = _facet_key(facet, request["key"]) or request["key"]
+    stat = _cell(index, cache, facet, key, meter)
+    want = min(max(int(request["want"]), 0), 8)
+    head = list(stat["top"])[:want]
+    return {"rid": request.get("rid"), "total": int(stat["n"]), "head": head}
 
 
 def answer_all(index, cache, requests, meter=None):
-    """Answer every probe in input order."""
+    """Answer every canonical probe in input order."""
     return [answer(index, cache, request, meter) for request in requests]
